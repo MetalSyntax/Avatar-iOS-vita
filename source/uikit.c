@@ -516,7 +516,7 @@ static const nmethod uievent_i[] = {
     NM("allTouches", ev_allTouches), NM("touchesForView:", ev_touchesForView), NM("touchesForWindow:", ev_touchesForView),
     NM("timestamp", ev_time), NM("type", ap_zero), {0}};
 
-#define MAX_TOUCH 11 // 2 reales + 8 botones (MAX_BIND) + dedo del STICK (input.c)
+#define MAX_TOUCH 12 // 2 reales + 8 botones (MAX_BIND) + dedo del STICK + dedo de RSTICK (cámara)
 static ui_touch *live[MAX_TOUCH]; // por id de dedo (input.c)
 static id touch_event;
 

@@ -9,3 +9,4 @@ const char *input_bind_label(int i);    // texto de la acción (4.ª columna de 
 const char *input_bind_button(int i);
 void input_bind_cycle(int i, int d);    // siguiente/anterior botón
 void input_save_controls(void);
+void input_release_all(void);           // suelta toques/sticks activos (p. ej. al abrir/cerrar opciones)

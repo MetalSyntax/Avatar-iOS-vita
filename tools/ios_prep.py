@@ -483,7 +483,24 @@ class CodeScan:
                             '__Znwm', '__Znam', '__Znwj', '__Znaj', '_malloc', '_calloc', '_realloc')
                             or m.syms[idx][0].startswith(('_gl', '_al'))):
                         self.alloc_stubs.add(s['addr'] + j * s['r2'])
+        # switch de Apple (libgcc armv6, Thumb): bl ___switchN + tabla en línea [N][N+1 entradas], última = default
+        # (Block Breaker 2: los casos de UpdateGameloftLogo quedaban sin escanear -> literales sin rebase)
+        self.switch = {val & ~1: name for name, typ, sect, desc, val in m.syms
+                       if name in ('___switch8', '___switchu8', '___switch16', '___switch32') and not typ & N_STAB}
         self.todo = list(roots)
+
+    def _switch_table(self, kind, t):
+        """Destinos (sin bit Thumb) y fin de la tabla que sigue a bl ___switchN; t = dirección de retorno."""
+        u = lambda fmt, a: struct.unpack_from(fmt, self.m.d, self.m.file_off(a))[0]
+        if kind == '___switch32':
+            n = u('<I', t)
+            return [t + u('<i', t + 4 + 4 * i) for i in range(n + 1)], t + 4 + 4 * (n + 1)
+        if kind == '___switch16':
+            n = u('<H', t)
+            return [t + 2 * u('<h', t + 2 + 2 * i) for i in range(n + 1)], t + 2 + 2 * (n + 1)
+        n = u('<B', t)
+        f = '<B' if kind == '___switchu8' else '<b'
+        return [t + 2 * u(f, t + 1 + i) for i in range(n + 1)], t + 1 + (n + 1)
 
     def run(self):
         cs = self.cs
@@ -519,7 +536,7 @@ class CodeScan:
                         disp = mem.disp if not getattr(ops[-1], 'subtracted', False) else -mem.disp
                         lit = base + disp
                         if mn == 'ldr':
-                            use = self._classify_use(md, nxt, ops[0].reg, insn.cc) if ops[0].reg != A.ARM_REG_PC else 'ptr'
+                            use = self._classify_use(md, nxt, ops[0].reg, insn.cc, lit) if ops[0].reg != A.ARM_REG_PC else 'ptr'
                             self.literals.setdefault(lit, (use, pc))
                             if ops[0].reg == A.ARM_REG_PC:
                                 v = self.m.u32(lit)
@@ -558,6 +575,12 @@ class CodeScan:
                     self.funcs.add(tgt | mode)
                     self.bl_targets.add(tgt & ~1)
                     self.todo.append(tgt | mode)
+                    if (tgt & ~1) in self.switch:
+                        dests, tend = self._switch_table(self.switch[tgt & ~1], nxt)
+                        self.todo.extend(d | thumb for d in dests if self.t0 <= d < self.t1)
+                        for w in range((nxt + 3) & ~3, tend - 3, 4):  # palabras enteras de la tabla: datos
+                            self.literals.setdefault(w, ('int', pc))
+                        break  # el helper no vuelve
                     self.after_bl.add(nxt)  # bl noreturn (__cxa_rethrow...): lo siguiente puede ser un landing pad SjLj
                 elif mn in ('b', 'cbz', 'cbnz') and ops and ops[-1].type == A.ARM_OP_IMM:
                     self.todo.append(ops[-1].imm | thumb)
@@ -590,7 +613,7 @@ class CodeScan:
             if insn is not None:
                 self.ends.add(pc + insn.size)  # solo tras salto/retorno incondicional (break)
 
-    def _classify_use(self, md, start, reg, cc=None):
+    def _classify_use(self, md, start, reg, cc=None, lit=None):
         """Mira las instrucciones siguientes: ¿el registro se usa como dirección o como número?"""
         from capstone import arm as A
         pc = start
@@ -612,6 +635,10 @@ class CodeScan:
                 return 'mul'
             reads = [o for o in ops[1:] if o.type == A.ARM_OP_REG and o.reg == reg]
             # PIC: add rX, pc, reg / ldr rX, [pc, reg] -> el literal es un desplazamiento, no puntero
+            # Thumb: add rX, pc (dos operandos; rX solo figura como destino) — Brain Challenge 2 0xfd68
+            if mn == 'add' and len(ops) == 2 and ops[0].type == A.ARM_OP_REG and ops[0].reg == reg \
+                    and ops[1].type == A.ARM_OP_REG and ops[1].reg == A.ARM_REG_PC:
+                return 'pcrel'
             if reads and any(o.type == A.ARM_OP_REG and o.reg == A.ARM_REG_PC for o in ops[1:]):
                 return 'pcrel'
             if any(o.type == A.ARM_OP_MEM and o.mem.base == A.ARM_REG_PC and o.mem.index == reg for o in ops):
@@ -644,9 +671,21 @@ class CodeScan:
                                               A.ARM_REG_R8, A.ARM_REG_R10, A.ARM_REG_R11) and not reads:
                 pc += insn.size  # callee-saved: la llamada lo preserva (Iron Man 2 0xeea8: ldr r4; bl; add r4,pc,r4)
                 continue
+            # llamada indirecta ARM (mov lr, pc; ldr pc, [rX]): r0-r3 son argumentos (Avatar 0xa0f64);
+            # r4+ los preserva la llamada: seguir mirando (Avatar 0x3d544, r5 = callback guardado después)
+            if mn in ('ldr', 'mov') and ops and ops[0].type == A.ARM_OP_REG and ops[0].reg == A.ARM_REG_PC \
+                    and reg in (A.ARM_REG_R0, A.ARM_REG_R1, A.ARM_REG_R2, A.ARM_REG_R3):
+                return 'arg'
             if mn in ('bl', 'blx', 'b'):
                 if ops and ops[0].type == A.ARM_OP_IMM and ops[0].imm in self.alloc_stubs:
                     return 'int'
+                # b incondicional que salta por encima del propio literal (su pool: Brain Challenge 2 0x10824:
+                # ldr r2; b; <pool>; add r2, pc): seguirlo. Solo ese caso: el análisis es lineal y otros
+                # saltos llevan a caminos donde el registro "muere" (Avatar 0x3d544)
+                if mn == 'b' and insn.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID) and ops and ops[0].type == A.ARM_OP_IMM \
+                        and lit is not None and pc < lit < ops[0].imm < self.t1:
+                    pc = ops[0].imm
+                    continue
                 return 'arg' if reg <= A.ARM_REG_R3 or reg in (A.ARM_REG_R0, A.ARM_REG_R1, A.ARM_REG_R2, A.ARM_REG_R3) else 'unknown'
             if ops and ops[0].type == A.ARM_OP_REG and ops[0].reg == reg and not mn.startswith(('str', 'cmp', 'tst')):
                 return 'dead'  # se sobrescribe sin leerse
@@ -725,6 +764,10 @@ def main():
             if not typ & N_STAB and (typ & N_TYPE) == N_SECT and sect == 1:
                 known.add(val | (1 if desc & N_ARM_THUMB_DEF else 0))
         roots = set(imps) | known
+        # destinos en __text de punteros exactos (vtables con reloc local): son código seguro
+        # (Avatar 0x1b330c -> 0x158d40, función hoja que nada más alcanza)
+        tx = m.sect('__text', '__TEXT')
+        roots |= {v for v in map(m.u32, exact) if tx['addr'] <= (v & ~1) < tx['addr'] + tx['size'] and (v & 1 or not v & 3)}
         if m.entry:
             roots.add(m.entry)
         # punteros a código en datos (iteración: vtables, callbacks)
@@ -759,12 +802,18 @@ def main():
                     continue
                 data_words.append(a)
 
-        # pasada 1: punteros a código con prólogo -> nuevas raíces
+        def after_pad(v):
+            # función hoja sin push tras el relleno de alineación (mov r0, r0): Avatar 0x158d40, que
+            # solo se referencia desde una vtable en datos
+            return (not v & 3 and in_text(v) and v - 4 >= scan.t0 and m.u32(v - 4) == 0xE1A00000
+                    and m.u32(v) >> 28 == 0xE and m.u32(v) != 0xE1A00000)
+
+        # pasada 1: punteros a código con prólogo (o tras relleno) -> nuevas raíces
         for _ in range(3):
             new = []
             for a in data_words:
                 v = m.u32(a)
-                if in_text(v) and not looks_func(v) and prologue(v):
+                if in_text(v) and not looks_func(v) and v not in scan.code and (prologue(v) or after_pad(v)):
                     new.append(v)
             if not new:
                 break
@@ -873,7 +922,10 @@ def main():
             if in_tconst(a) and v not in cstarts:
                 doubt.append(('data-textconst->text' if in_text(v) else 'data-textconst->data', a, v))
                 continue
-            if a not in vt and numeric_table(a):
+            # excepto tablas de cadenas: valor y >=2 vecinos son inicios de cadena (GRT2 0x31f1a4: nombres de
+            # extensiones GL en 0x2f00xx, ambas mitades < 0x400 -> parecían pares uint16 de zlib)
+            if a not in vt and numeric_table(a) and not (
+                    v in cstarts and sum(m.u32(a + 4 * k) in cstarts for k in (-2, -1, 1, 2)) >= 2):
                 doubt.append(('data-numtable', a, v))
                 continue
             if in_ptr_sect(v):
@@ -911,7 +963,7 @@ def main():
         # literal que las apunta y se escanean para ver sus propios literales (iteración).
         def is_orphan(v, use):
             return (use in ('store', 'ptr', 'arg', 'move') and in_text(v) and (v & 3) == 0 and v not in scan.code
-                    and (m.u32(v) >> 28) == 0xE and ((v - 4) in scan.literals or v in scan.ends))
+                    and (m.u32(v) >> 28) == 0xE and ((v - 4) in scan.literals or v in scan.ends or after_pad(v)))
         for _ in range(6):
             new = {m.u32(l) for l, (u, _i) in list(scan.literals.items())
                    if m.lo <= m.u32(l) < m.hi and is_orphan(m.u32(l), u) and m.u32(l) not in scan.funcs}
@@ -954,13 +1006,24 @@ def main():
                 # RS3: función solo alcanzable por puntero (empieza con ldr/mov, sin prólogo) guardada como callback:
                 # valor 4-alineado en __text que el descenso recursivo no vio como código y empieza con ARM AL.
                 orphan = is_orphan(v, use) or (v in scan.funcs and use in ('store', 'ptr', 'arg', 'move'))
-                if is_strong(v) or orphan or (is_weak(v) and use in ('arg', 'store', 'move', 'ptr')) or (
+                # débil solo si se guarda (landing pads SjLj, GRT2); como arg/move era un tamaño (Avatar
+                # 0x10020 a operator new -> NULL) y 0x...fff es máscara (Brain Challenge 2 0xfffff)
+                # tras relleno mov r0,r0 = inicio de función hoja pasado como callback (Avatar 0x3a990)
+                if is_strong(v) or orphan or (is_weak(v) and use in ('store', 'ptr') and v & (v + 1)) or (
+                        after_pad(v) and use in ('arg', 'store', 'move', 'ptr', 'unknown')) or (
                         use == 'store' and v in scan.after_bl and v in scan.code and v & 0xFF):
                     lit_ptr.add(lit)
                 else:
                     doubt.append(('lit->text-nofunc', lit, v))
             else:
                 doubt.append(('lit->other', lit, v))
+        # strlen con pre-incremento (ldrb [r3, #1]!): gcc carga cadena-1 junto a la cadena; si la cadena se
+        # rebasea, cadena-1 también (Brain Challenge 2 0x1b9ecc = 0x3d678f: longitud enorme -> IrrAlloc NULL)
+        accepted = {m.u32(a) for a in lit_ptr}
+        for kind, a, v in list(doubt):
+            if a in scan.literals and (v + 1) in cstarts and (v + 1) in accepted:
+                lit_ptr.add(a)
+                doubt.remove((kind, a, v))
         # RS3: tablas de cadenas en __text/__const cuyas entradas apuntan al INTERIOR de una cadena (ld funde
         # sufijos: 0x6e08b9, 0x6e08b8 = "OpenGL " y su cola). Un valor dentro de __cstring junto a otro puntero
         # a cadena ya aceptado (vecino de 4 bytes) es otro puntero de la misma tabla.

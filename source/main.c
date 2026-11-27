@@ -50,7 +50,7 @@ static int next_log_number(void) {
     return last % 999 + 1;
 }
 
-// Binario sin símbolos: el start de crt1 (ARM) termina con "bl/blx main" antes de exit.
+// Binario sin símbolos: el start de crt1 (ARM) termina con "bl/blx main" (directo o vía __nl_symbol_ptr) antes de exit.
 static uintptr_t find_main_from_start(uintptr_t start) {
     if (!start || (start & 1))
         return 0;
@@ -61,6 +61,17 @@ static uintptr_t find_main_from_start(uintptr_t start) {
             return (uintptr_t)p + 8 + off;
         if ((w >> 25) == 0x7D) // blx imm (ARM -> Thumb), H = bit 24
             return ((uintptr_t)p + 8 + off + ((w >> 23) & 2)) | 1;
+        // crt1 con stub indirecto PIC: ldr r12, [pc, #imm]; add r12, pc, r12; ldr r12, [r12]; blx r12
+        if ((w & 0xFFFFF000) == 0xE59FC000 && p[1] == 0xE08FC00C && p[2] == 0xE59CC000 && p[3] == 0xE12FFF3C) {
+            int32_t rel = *(int32_t *)((uintptr_t)&p[0] + 8 + (w & 0xFFF));
+            uintptr_t slot = (uintptr_t)&p[1] + 8 + rel;
+            return *(uintptr_t *)slot;
+        }
+        // crt1 con stub indirecto no-PIC: ldr r12, [pc, #imm]; ldr r12, [r12]; blx r12
+        if ((w & 0xFFFFF000) == 0xE59FC000 && p[1] == 0xE59CC000 && p[2] == 0xE12FFF3C) {
+            uintptr_t slot = *(uintptr_t *)((uintptr_t)&p[0] + 8 + (w & 0xFFF));
+            return *(uintptr_t *)slot;
+        }
     }
     return 0;
 }

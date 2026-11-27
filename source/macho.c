@@ -359,7 +359,7 @@ static void patch_vfp_vectors(void) {
     };
     uint32_t *w = (uint32_t *)text_buf, n = text_size / 4, blocks = 0;
     for (uint32_t i = 1; i + 1 < n; i++) {
-        if ((w[i] & 0x0fff0fff) != 0x0ee10a10 || (w[i - 1] & 0x0fe00fff) != 0x03800803) // orr rX, rY, #0x30000; vmsr
+        if ((w[i] & 0x0fff0fff) != 0x0ee10a10 || (w[i - 1] & 0x0fe00ff8) != 0x03800800 || !(w[i - 1] & 0x7)) // orr rX, rY, #0x10000..0x70000 (LEN=1..7); vmsr
             continue;
         uint32_t end = i + 1;
         while (end < n && end < i + 64 && (w[end] & 0x0fff0fff) != 0x0ee10a10)

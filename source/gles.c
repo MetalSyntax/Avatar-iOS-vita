@@ -42,6 +42,9 @@
 #ifndef PORT_TRACE_EVERY
 #define PORT_TRACE_EVERY 0 // port_config.h: trazar además un frame cada N presentaciones (8 veces)
 #endif
+#ifndef PORT_TRIPLE_BUFFERING
+#define PORT_TRIPLE_BUFFERING 0
+#endif
 
 int fb_w = 320, fb_h = 480;
 int gles_api = 1; // EAGLContext initWithAPI: (uikit.c); 2 = GLES2 (shaders del juego, sin FFP)
@@ -242,6 +245,8 @@ static int skin(int lo, int hi);
 static void unskin(void);
 // ponytail: diagnóstico corrida 013 (INVALID_ENUM pendiente en cada draw): qué llamada lo genera. Quitar junto al trazado.
 static void chk(const char *fn, unsigned a, unsigned b) {
+    if (!PORT_GL_DIAG)
+        return;
     static int n;
     GLenum e = glGetError();
     if (e && n++ < 40)
@@ -434,7 +439,7 @@ static int hud_zone(const float *m, const float *v) {
 // 1 = ya dibujado (filtrado o vacío), 0 = dibujar normal.
 static int hud_draw(GLenum mode, GLsizei count, GLenum type, const void *idx) {
 #ifdef PORT_HUD_ZONES
-    if (!opt_hud_hidden || !race_frame || mode != GL_TRIANGLES)
+    if (opt_hud_opacity > 0 || !race_frame || mode != GL_TRIANGLES)
         return 0;
     int h = -1;
     for (int i = 0; i < nhud_prog; i++)
@@ -507,9 +512,174 @@ static int hud_draw(GLenum mode, GLsizei count, GLenum type, const void *idx) {
 #endif
 }
 
+#ifdef PORT_HUD_ZONES
+static void ffp_get_v(const uint8_t *vbase, int vs, int sz, GLenum vty, int vi, float out[3]) {
+    const uint8_t *p = vbase + (size_t)vi * vs;
+    for (int c = 0; c < 3; c++) {
+        if (c >= sz) { out[c] = 0; continue; }
+        out[c] = vty == GL_FLOAT ? ((const float *)p)[c] : vty == GL_FIXED ? ((const int32_t *)p)[c] * (1.0f / 65536.0f)
+               : vty == GL_SHORT ? (float)((const int16_t *)p)[c] : (float)((const int8_t *)p)[c];
+    }
+}
+
+static void ffp_begin_alpha(float a_scale, GLboolean *blend_was, int *col_arr_mod, int lo, int hi) {
+    *blend_was = glIsEnabled(GL_BLEND);
+    *col_arr_mod = 0;
+    if (!*blend_was) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    if (cl_on[A_COL] && arr[A_COL].size >= 4 && hi > lo && hi <= 256) {
+        const uint8_t *cb = arr[A_COL].vbo ? (const uint8_t *)vbo_data(arr[A_COL].vbo) + (uintptr_t)arr[A_COL].ptr : arr[A_COL].ptr;
+        if (cb) {
+            static float *ac_buf;
+            static int ac_cap;
+            if (hi * 4 > ac_cap) {
+                ac_cap = hi * 4;
+                ac_buf = realloc(ac_buf, ac_cap * sizeof(float));
+            }
+            if (ac_buf) {
+                GLenum cty = arr[A_COL].type;
+                int cs = arr[A_COL].stride ? arr[A_COL].stride : arr[A_COL].size * (cty == GL_UNSIGNED_BYTE || cty == GL_BYTE ? 1 : 4);
+                for (int i = lo; i < hi; i++) {
+                    const uint8_t *cp = cb + (size_t)i * cs;
+                    float *d = ac_buf + i * 4;
+                    if (cty == GL_UNSIGNED_BYTE) {
+                        d[0] = cp[0] / 255.0f; d[1] = cp[1] / 255.0f; d[2] = cp[2] / 255.0f; d[3] = (cp[3] / 255.0f) * a_scale;
+                    } else if (cty == GL_FIXED) {
+                        const int32_t *x = (const int32_t *)cp;
+                        d[0] = x[0] / 65536.0f; d[1] = x[1] / 65536.0f; d[2] = x[2] / 65536.0f; d[3] = (x[3] / 65536.0f) * a_scale;
+                    } else if (cty == GL_FLOAT) {
+                        const float *f = (const float *)cp;
+                        d[0] = f[0]; d[1] = f[1]; d[2] = f[2]; d[3] = f[3] * a_scale;
+                    }
+                }
+                if (bound_array_buffer) glBindBuffer(GL_ARRAY_BUFFER, 0);
+                glColorPointer(4, GL_FLOAT, 0, ac_buf);
+                if (bound_array_buffer) glBindBuffer(GL_ARRAY_BUFFER, bound_array_buffer);
+                *col_arr_mod = 1;
+            }
+        }
+    }
+    if (!*col_arr_mod)
+        glColor4f(color[0] / 65536.0f, color[1] / 65536.0f, color[2] / 65536.0f, (color[3] / 65536.0f) * a_scale);
+}
+
+static void ffp_end_alpha(GLboolean blend_was, int col_arr_mod) {
+    if (col_arr_mod)
+        set_pointer(A_COL, 0, 0);
+    else
+        glColor4x(color[0], color[1], color[2], color[3]);
+    if (!blend_was)
+        glDisable(GL_BLEND);
+}
+#endif
+
+static int hud_draw_ffp(GLenum mode, GLsizei count, GLenum type, const void *idx, int is_arrays, GLint first) {
+#ifdef PORT_HUD_ZONES
+    if (opt_hud_opacity >= 100 || gles_api != 1 || count <= 0 || count > 24 || arr[A_VTX].size < 2)
+        return 0;
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)
+        return 0;
+    if (glIsEnabled(GL_LIGHTING))
+        return 0;
+    GLfloat pm[16], mv[16], mvp[16];
+    glGetFloatv(GL_PROJECTION_MATRIX, pm);
+    if (pm[15] != 1.0f || pm[11] != 0.0f)
+        return 0;
+    const uint8_t *vbase = arr[A_VTX].vbo ? (const uint8_t *)vbo_data(arr[A_VTX].vbo) + (uintptr_t)arr[A_VTX].ptr : arr[A_VTX].ptr;
+    if (!vbase)
+        return 0;
+    glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++)
+            mvp[c * 4 + r] = pm[r] * mv[c * 4] + pm[4 + r] * mv[c * 4 + 1] + pm[8 + r] * mv[c * 4 + 2] + pm[12 + r] * mv[c * 4 + 3];
+    int sz = arr[A_VTX].size;
+    GLenum vty = arr[A_VTX].type;
+    int vs = arr[A_VTX].stride ? arr[A_VTX].stride : sz * (vty == GL_SHORT ? 2 : vty == GL_BYTE ? 1 : 4);
+    if (!is_arrays && mode == GL_TRIANGLES && (type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT)) {
+        const uint8_t *ib = bound_element_buffer ? (const uint8_t *)vbo_data(bound_element_buffer) + (uintptr_t)idx : idx;
+        if (!ib)
+            return 0;
+        int isz = type == GL_UNSIGNED_INT ? 4 : 2;
+        static uint8_t *out_b, *in_b;
+        static int cap_b;
+        if (count * isz > cap_b) {
+            free(out_b); free(in_b);
+            cap_b = count * isz;
+            out_b = malloc(cap_b); in_b = malloc(cap_b);
+            if (!out_b || !in_b) { cap_b = 0; return 0; }
+        }
+        int kept = 0, hid = 0, max_vi = 0, min_vi = 0x7fffffff;
+        for (int t = 0; t + 2 < count; t += 3) {
+            int z = -2;
+            for (int k = 0; k < 3; k++) {
+                uint32_t vi = isz == 4 ? ((const uint32_t *)ib)[t + k] : ((const uint16_t *)ib)[t + k];
+                if ((int)vi > max_vi) max_vi = (int)vi;
+                if ((int)vi < min_vi) min_vi = (int)vi;
+                float v[3]; ffp_get_v(vbase, vs, sz, vty, (int)vi, v);
+                int zk = hud_zone(mvp, v);
+                z = z == -2 || z == zk ? zk : -1;
+            }
+            if (z < 0)
+                memcpy(out_b + kept++ * 3 * isz, ib + t * isz, 3 * isz);
+            else
+                memcpy(in_b + hid++ * 3 * isz, ib + t * isz, 3 * isz);
+        }
+        if (!hid)
+            return 0;
+        for (int k = 0; k < A_N; k++)
+            if (k != A_COL && DRAW_CONV(k))
+                set_pointer(k, min_vi, max_vi + 1);
+        if (bound_element_buffer) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        if (kept) {
+            if (DRAW_CONV(A_COL)) set_pointer(A_COL, min_vi, max_vi + 1);
+            glDrawElements(mode, kept * 3, type, out_b);
+        }
+        if (opt_hud_opacity > 0) {
+            GLboolean blend_was; int col_mod;
+            ffp_begin_alpha(opt_hud_opacity / 100.0f, &blend_was, &col_mod, min_vi, max_vi + 1);
+            glDrawElements(mode, hid * 3, type, in_b);
+            ffp_end_alpha(blend_was, col_mod);
+        }
+        if (bound_element_buffer) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bound_element_buffer);
+        return 1;
+    }
+    const uint8_t *ib = !is_arrays ? (bound_element_buffer ? (const uint8_t *)vbo_data(bound_element_buffer) + (uintptr_t)idx : idx) : NULL;
+    int z = -2, max_vi = 0, min_vi = 0x7fffffff;
+    for (int i = 0; i < count; i++) {
+        int vi = is_arrays ? (first + i) : !ib ? -1 : (type == GL_UNSIGNED_BYTE ? ((const uint8_t *)ib)[i] : type == GL_UNSIGNED_INT ? (int)((const uint32_t *)ib)[i] : ((const uint16_t *)ib)[i]);
+        if (vi < 0) return 0;
+        if (vi > max_vi) max_vi = vi;
+        if (vi < min_vi) min_vi = vi;
+        float v[3]; ffp_get_v(vbase, vs, sz, vty, vi, v);
+        int zk = hud_zone(mvp, v);
+        z = z == -2 || z == zk ? zk : -1;
+        if (z < 0) return 0;
+    }
+    if (opt_hud_opacity == 0)
+        return 1;
+    for (int k = 0; k < A_N; k++)
+        if (k != A_COL && DRAW_CONV(k))
+            set_pointer(k, min_vi, max_vi + 1);
+    GLboolean blend_was; int col_mod;
+    ffp_begin_alpha(opt_hud_opacity / 100.0f, &blend_was, &col_mod, min_vi, max_vi + 1);
+    if (is_arrays)
+        glDrawArrays(mode, first, count);
+    else
+        glDrawElements(mode, count, type, idx);
+    ffp_end_alpha(blend_was, col_mod);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static void g_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     trace_draw("DrawArrays", mode, count, first);
     draw_calls++;
+    if (gles_api == 1 && hud_draw_ffp(mode, count, 0, NULL, 1, first))
+        return;
     PROF(P_CONV, convert_fixed(first, first + count));
     int skinned;
     PROF(P_SKIN, skinned = skin(first, first + count));
@@ -522,6 +692,8 @@ static void g_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void
     trace_draw("DrawElements", mode, count, 0);
     draw_calls++;
     if (gles_api == 2 && hud_draw(mode, count, type, idx))
+        return;
+    if (gles_api == 1 && hud_draw_ffp(mode, count, type, idx, 0, 0))
         return;
     extern int palette_active(void);
     int need_fixed = palette_active();
@@ -1131,7 +1303,7 @@ void gles_set_size(int w, int h) {
 }
 
 void gles_init(void) {
-    vglUseTripleBuffering(GL_FALSE);
+    vglUseTripleBuffering(PORT_TRIPLE_BUFFERING ? GL_TRUE : GL_FALSE);
     options_load(); // MSAA se fija acá (vitaGL lo aplica a la pantalla y a todos los FBO)
     // La caché de vitaGL se indexa por el GLSL original: al cambiar los bindings de varyings (abajo) hay que cambiar
     // de carpeta o reusa los GXP viejos. Subir el sufijo cada vez que cambien los vglAddSemanticBinding*.

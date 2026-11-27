@@ -54,6 +54,10 @@ int darwin_vformat(char *out, size_t size, const char *fmt, words *w) {
         char conv = *fmt ? *fmt++ : 0;
         char *dst = n < size ? out + n : NULL;
         size_t room = n < size ? size - n : 0;
+        // sprintf llega con size = INT_MAX: que dst + room no dé la vuelta a 32 bits (glibc del hosttest
+        // recortaba un carácter en buffers de __DATA en 0x98xxxxxx; Brain Challenge "game_ap/")
+        if (dst && room > UINTPTR_MAX - (uintptr_t)dst)
+            room = UINTPTR_MAX - (uintptr_t)dst;
 #define EMIT(v) (nstar == 0 ? snprintf(dst, room, spec, v) \
                  : nstar == 1 ? snprintf(dst, room, spec, star[0], v) : snprintf(dst, room, spec, star[0], star[1], v))
         int r = 0;
