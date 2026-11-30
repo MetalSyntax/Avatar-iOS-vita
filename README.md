@@ -83,6 +83,29 @@ no MainWindow nib: `UIApplicationMain` creates the window and `EAGLView` from th
 
 ---
 
+## 🎨 LiveArea
+
+<table>
+  <tr>
+    <th align="center">Icon (<code>icon0.png</code>)</th>
+    <th align="center">Startup (<code>startup.png</code>)</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="extras/livearea/icon0.png" alt="James Cameron's Avatar LiveArea Icon" width="128"></td>
+    <td align="center"><img src="extras/livearea/startup.png" alt="James Cameron's Avatar LiveArea Startup" width="280"></td>
+  </tr>
+  <tr>
+    <th align="center">Background (<code>bg0.png</code>)</th>
+    <th align="center">Banner (<code>pic0.png</code>)</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="extras/livearea/bg0.png" alt="James Cameron's Avatar LiveArea Background" width="420"></td>
+    <td align="center"><img src="extras/livearea/pic0.png" alt="James Cameron's Avatar LiveArea Banner" width="420"></td>
+  </tr>
+</table>
+
+---
+
 ## 🎮 Status & Playability
 
 **Status: WIP (v01.00)**: the port builds and stages its data, but the last console run recorded in the repo
